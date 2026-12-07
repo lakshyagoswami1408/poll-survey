@@ -1,0 +1,65 @@
+// Database security rules.
+// Copy everything in this file into:
+// Firebase console > Databases & Storage > Firestore > Rules, then click Publish.
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    match /surveys/{surveyId} {
+
+      function isOwner() {
+        return request.auth != null && resource.data.ownerId == request.auth.uid;
+      }
+
+      // Open = not closed, before the deadline, and under the quota.
+      function isOpen() {
+        return resource.data.closed == false
+          && (resource.data.closesAt == 0 || request.time.toMillis() < resource.data.closesAt)
+          && (resource.data.maxResponses == 0 || resource.data.responseCount < resource.data.maxResponses);
+      }
+
+      function countsOneView() {
+        return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['views'])
+          && request.resource.data.views == resource.data.views + 1;
+      }
+
+      function countsOneResponse() {
+        let newId = request.resource.data.lastResponseId;
+        let newResponse = /databases/$(database)/documents/surveys/$(surveyId)/responses/$(newId);
+        return isOpen()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['responseCount', 'lastResponseId'])
+          && request.resource.data.responseCount == resource.data.responseCount + 1
+          && !exists(newResponse)
+          && existsAfter(newResponse);
+      }
+
+      // Anyone with the link can open one survey, but only the owner can list theirs.
+      allow get: if true;
+      allow list: if isOwner();
+
+      allow create: if request.auth != null
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.responseCount == 0
+        && request.resource.data.views == 0;
+
+      allow update: if (isOwner() && request.resource.data.ownerId == resource.data.ownerId)
+        || countsOneView()
+        || countsOneResponse();
+
+      allow delete: if isOwner();
+
+      match /responses/{responseId} {
+        // Anyone can answer (no login), only together with the counter update above.
+        allow create: if getAfter(/databases/$(database)/documents/surveys/$(surveyId)).data.lastResponseId == responseId
+          && get(/databases/$(database)/documents/surveys/$(surveyId)).data.get('lastResponseId', '') != responseId
+          && request.resource.data.keys().hasOnly(['answers', 'lang', 'seconds', 'createdAt'])
+          && request.resource.data.answers is map
+          && request.resource.data.createdAt is number;
+
+        // Only the survey owner can see or delete answers.
+        allow read, delete: if request.auth != null
+          && get(/databases/$(database)/documents/surveys/$(surveyId)).data.ownerId == request.auth.uid;
+      }
+    }
+  }
+}
